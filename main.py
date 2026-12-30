@@ -43,7 +43,12 @@ ALANLAR = [
     ("bekle", "Tık sonrası bekleme (sn)", "0.25"),
     ("dongu_bekleme", "Tur bekleme (sn)", "0.001"),
     ("olcek_modu", "Ölçek (1x / hizli / genis)", "1x"),
+    ("hassasiyet", "Mouse hassasiyeti", "1.0"),
+    ("max_adim", "Tek hamle sınırı (px)", "600"),
+    ("kare", "Hamle sonrası bekleme (sn)", "0.025"),
 ]
+SADECE_1 = {"sol", "sag", "yukari", "asagi", "kos", "uzak", "yakin", "dongu_bekleme"}
+SADECE_2 = {"hassasiyet", "max_adim", "kare"}
 
 OLCEK_TABLOSU = {
     "1x": (1.0,),
@@ -72,12 +77,29 @@ def en_iyi_eslesme(gri, sablonlar, esik):
     return en_iyi
 
 
+def kismi_eslesme(gri, sablonlar, esik):
+    """Hedefin bir kısmı kapalıysa üst / sol / sağ parçasını arar."""
+    en_iyi = None
+    for no, (_isim, t) in sablonlar:
+        h, w = t.shape[:2]
+        ph, pw = int(h * 0.6), int(w * 0.6)
+        for parca, ox, oy in ((t[:ph], 0, (h - ph) // 2),
+                              (t[:, :pw], (w - pw) // 2, 0),
+                              (t[:, w - pw:], -((w - pw) // 2), 0)):
+            if min(parca.shape[:2]) < 16:
+                continue
+            r = en_iyi_eslesme(gri, [(no, ("", parca))], esik)
+            if r and (en_iyi is None or r[0] > en_iyi[0]):
+                en_iyi = (r[0], r[1] + ox, r[2] + oy, w, h, no)
+    return en_iyi
+
+
 class Uygulama:
     def __init__(self, kok: tk.Tk):
         self.kok = kok
-        kok.title("Maden Yardımcısı v3")
+        kok.title("Maden Yardımcısı v4")
         kok.attributes("-topmost", True)
-        kok.geometry("780x600")
+        kok.geometry("800x680")
         kok.protocol("WM_DELETE_WINDOW", self.kapat)
 
         self.dur = threading.Event()
@@ -97,6 +119,9 @@ class Uygulama:
             (HEDEFLER_KLASORU / "hedef_001.png").write_bytes(ESKI_SEKIL.read_bytes())
 
         self.alan = kayit.get("alan")
+        self.merkez = kayit.get("merkez")
+        self.mod = 1
+        self.ot = tk.BooleanVar(value=kayit.get("ot", True))
         if "aktif_hedefler" in kayit:
             self.aktif_hedefler = set(kayit["aktif_hedefler"])
         else:
@@ -105,14 +130,18 @@ class Uygulama:
         # Durum çubuğu önce yerleşir, böylece pencere küçülse de görünür
         self.etiket_durum = ttk.Label(kok, padding=(8, 0, 8, 8))
         self.etiket_durum.pack(side="bottom", fill="x")
-        ana = ttk.Frame(kok, padding=8)
-        ana.pack(fill="both", expand=True)
+        self.menu = ttk.Frame(kok, padding=40)
+        self.menu.pack(fill="both", expand=True)
+        for yazi, no in (("1. Mod: Yön Tuşları", 1), ("2. Mod: Doğrudan Mouse", 2)):
+            ttk.Button(self.menu, text=yazi, command=lambda n=no: self.mod_ac(n)).pack(fill="x", pady=10, ipady=20)
+        ana = self.ana = ttk.Frame(kok, padding=8)
 
         sol = ttk.LabelFrame(ana, text="Kontroller & Hız", padding=8)
         sol.pack(side="left", fill="y", padx=(0, 8))
-        self.giris = {}
+        self.giris, self.satirlar = {}, {}
         for i, (ad, etiket, varsayilan) in enumerate(ALANLAR):
-            ttk.Label(sol, text=etiket).grid(row=i, column=0, sticky="w", pady=2)
+            yazi = ttk.Label(sol, text=etiket)
+            yazi.grid(row=i, column=0, sticky="w", pady=2)
             deger = str(kayit.get(ad, varsayilan))
             if ad == "olcek_modu":
                 e = ttk.Combobox(sol, values=list(OLCEK_TABLOSU), width=11, state="readonly")
@@ -122,16 +151,21 @@ class Uygulama:
                 e.insert(0, deger)
             e.grid(row=i, column=1, sticky="e", padx=(6, 0), pady=2)
             self.giris[ad] = e
+            self.satirlar[ad] = (yazi, e)
 
         dugmeler = [
-            ("Tarama Alanı Seç", lambda: self.secim_baslat(False)),
+            ("Tarama Alanı Seç", lambda: self.secim_baslat("alan")),
+            ("⊕ Merkez Nokta İşaretle", lambda: self.secim_baslat("merkez")),
             ("Ayarları Kaydet", self.ayar_kaydet),
             ("Başlat / Durdur (F8)", self.degistir),
+            ("← Geri (Ana Menü)", self.menuye_don),
         ]
         for i, (yazi, komut) in enumerate(dugmeler, start=len(ALANLAR)):
             ttk.Button(sol, text=yazi, command=komut).grid(row=i, column=0, columnspan=2, sticky="ew", pady=2)
         self.lbl_alan = ttk.Label(sol, text=self.alan_ozeti(), wraplength=240)
-        self.lbl_alan.grid(row=len(ALANLAR) + 3, column=0, columnspan=2, sticky="w", pady=(6, 0))
+        self.lbl_alan.grid(row=len(ALANLAR) + len(dugmeler), column=0, columnspan=2, sticky="w", pady=(6, 0))
+        ttk.Checkbutton(sol, text="Ot/çimen toleransı", variable=self.ot).grid(
+            row=len(ALANLAR) + len(dugmeler) + 1, column=0, columnspan=2, sticky="w")
 
         sag = ttk.LabelFrame(ana, text="Hedef Resimleri", padding=8)
         sag.pack(side="right", fill="both", expand=True)
@@ -139,7 +173,7 @@ class Uygulama:
         satir.pack(fill="x", pady=(0, 6))
         for yazi, komut in [
             ("Resim Ekle", self.dosyadan_ekle),
-            ("Ekrandan Seç", lambda: self.secim_baslat(True)),
+            ("Ekrandan Seç", lambda: self.secim_baslat("hedef")),
             ("Aç / Kapat", self.secili_ac_kapat),
             ("Sil", self.secili_sil),
             ("Klasör", lambda: os.startfile(str(HEDEFLER_KLASORU))),
@@ -158,6 +192,22 @@ class Uygulama:
 
         self.hedefleri_yenile()
         self.izle()
+
+    def mod_ac(self, no):
+        self.mod = no
+        gizli = SADECE_2 if no == 1 else SADECE_1
+        for ad, widgetlar in self.satirlar.items():
+            for w in widgetlar:
+                w.grid_remove() if ad in gizli else w.grid()
+        self.menu.pack_forget()
+        self.ana.pack(fill="both", expand=True)
+        self.durum_yaz(f"{no}. mod hazır")
+
+    def menuye_don(self):
+        self.dur.set()
+        self.ana.pack_forget()
+        self.menu.pack(fill="both", expand=True)
+        self.durum_yaz("Mod seç")
 
     # ---------- hedef listesi ----------
     def hedef_dosyalari(self):
@@ -249,13 +299,14 @@ class Uygulama:
 
     def alan_ozeti(self):
         a = self.alan
-        return f"Alan: {a['width']}x{a['height']} ({a['left']}, {a['top']})" if a else "Alan: Seçilmedi"
+        alan = f"Alan: {a['width']}x{a['height']} ({a['left']}, {a['top']})" if a else "Alan: Seçilmedi"
+        return alan + f"\nMerkez: {tuple(self.merkez) if self.merkez else 'ekran ortası'}"
 
     def ham_ayarlar(self):
         return {ad: w.get().strip().lower() for ad, w in self.giris.items()}
 
     def ayar_kaydet(self):
-        veri = {**self.ham_ayarlar(), "alan": self.alan, "aktif_hedefler": sorted(self.aktif_hedefler)}
+        veri = {**self.ham_ayarlar(), "alan": self.alan, "merkez": self.merkez, "ot": self.ot.get(), "aktif_hedefler": sorted(self.aktif_hedefler)}
         try:
             AYAR_DOSYASI.write_text(json.dumps(veri, ensure_ascii=False, indent=2), encoding="utf-8")
             self.durum_yaz("Ayarlar kaydedildi")
@@ -270,7 +321,7 @@ class Uygulama:
             if not (bos_olur or fare or a[ad] in pydirectinput.KEYBOARD_MAPPING):
                 raise ValueError(f"Geçersiz tuş: {a[ad]}")
         sayi = {}
-        for ad in ("esik", "uzak", "yakin", "bekle", "dongu_bekleme"):
+        for ad in ("esik", "uzak", "yakin", "bekle", "dongu_bekleme", "hassasiyet", "max_adim", "kare"):
             try:
                 sayi[ad] = float(a[ad].replace(",", "."))
             except ValueError:
@@ -279,15 +330,17 @@ class Uygulama:
                 raise ValueError("Sayılar negatif olamaz")
         if not 0.5 <= sayi["esik"] <= 0.99:
             raise ValueError("Benzerlik 0.50 - 0.99 olmalı")
+        if sayi["hassasiyet"] <= 0 or sayi["max_adim"] < 1:
+            raise ValueError("Hassasiyet ve hamle sınırı sıfırdan büyük olmalı")
         return a, sayi
 
     # ---------- ekran seçimi ----------
-    def secim_baslat(self, hedef_mi):
+    def secim_baslat(self, tur):
         self.dur.set()
         self.kok.withdraw()
-        self.kok.after(1200, lambda: self.secim_penceresi(hedef_mi))
+        self.kok.after(1200, lambda: self.secim_penceresi(tur))
 
-    def secim_penceresi(self, hedef_mi):
+    def secim_penceresi(self, tur):
         with mss.mss() as s:
             m = s.monitors[1]
             ham = np.array(s.grab(m))[:, :, :3].copy()
@@ -321,9 +374,14 @@ class Uygulama:
             x1, x2 = sorted((bas[0], max(0, min(o.x, m["width"]))))
             y1, y2 = sorted((bas[1], max(0, min(o.y, m["height"]))))
             kapat()
+            if tur == "merkez":
+                self.merkez = [m["left"] + o.x, m["top"] + o.y]
+                self.lbl_alan.config(text=self.alan_ozeti())
+                self.ayar_kaydet()
+                return
             if x2 - x1 <= 5 or y2 - y1 <= 5:
                 return
-            if hedef_mi:
+            if tur == "hedef":
                 ok, buf = cv2.imencode(".png", ham[y1:y2, x1:x2])
                 if ok:
                     isim = f"hedef_{int(time.time() * 1000)}.png"
@@ -347,6 +405,9 @@ class Uygulama:
         return self.is_parcacigi is not None and self.is_parcacigi.is_alive()
 
     def degistir(self):
+        if not self.ana.winfo_ismapped() and not self.calisiyor_mu():
+            self.durum_yaz("Önce bir mod seç")
+            return
         if self.calisiyor_mu():
             self.dur.set()
             self.durum_yaz("Durduruldu")
@@ -364,14 +425,25 @@ class Uygulama:
         self.ayar_kaydet()
         self.dur = threading.Event()
         self.is_parcacigi = threading.Thread(
-            target=self.dongu, args=(self.dur, a, sayi, dict(self.alan), yollar), daemon=True
+            target=self.dongu, daemon=True,
+            args=(self.dur, a, sayi, dict(self.alan), yollar, self.mod, self.merkez, self.ot.get())
         )
         self.is_parcacigi.start()
 
-    def dongu(self, dur, a, sayi, alan, yollar):
+    def dongu(self, dur, a, sayi, alan, yollar, mod, merkez, ot):
         basili = set()
 
-        def tuslari_ayarla(istenen):
+        gecmis = []          # 1. mod: (basılı tuşlar, süre)
+        toplam = [0, 0]      # 2. mod: gönderilen mouse hareketi
+        son_degisim = [0.0]
+
+        def tuslari_ayarla(istenen, kaydet=True):
+            if istenen == basili:
+                return
+            simdi = time.perf_counter()
+            if kaydet and basili:
+                gecmis.append((frozenset(basili), simdi - son_degisim[0]))
+            son_degisim[0] = simdi
             # Sadece değişen tuşlar bırakılır/basılır; diğerleri basılı kalır
             for t in list(basili - istenen):
                 pydirectinput.keyUp(t)
@@ -380,6 +452,28 @@ class Uygulama:
             for t in sorted(istenen - basili, key=lambda t: t != a["kos"]):
                 pydirectinput.keyDown(t)
                 basili.add(t)
+
+        def mouse_oynat(x, y):
+            ctypes.windll.user32.mouse_event(0x0001, int(x), int(y), 0, 0)  # göreli hareket
+
+        def merkeze_don():
+            if mod == 1:
+                ters = {a["sol"]: a["sag"], a["sag"]: a["sol"], a["yukari"]: a["asagi"], a["asagi"]: a["yukari"]}
+                for tuslar, sure in reversed(gecmis):
+                    if dur.is_set():
+                        break
+                    tuslari_ayarla({ters.get(t, t) for t in tuslar}, False)
+                    time.sleep(sure)
+                tuslari_ayarla(set(), False)
+                gecmis.clear()
+            else:
+                while any(toplam) and not dur.is_set():
+                    lim = int(sayi["max_adim"])
+                    x, y = (max(-lim, min(lim, v)) for v in toplam)
+                    mouse_oynat(-x, -y)
+                    toplam[0] -= x
+                    toplam[1] -= y
+                    time.sleep(sayi["kare"])
 
         try:
             sablonlar = []
@@ -403,7 +497,8 @@ class Uygulama:
             kayip_zamani = None
             with mss.mss() as s:
                 m = s.monitors[1]
-                mx, my = m["left"] + m["width"] // 2, m["top"] + m["height"] // 2
+                mx, my = merkez or (m["left"] + m["width"] // 2, m["top"] + m["height"] // 2)
+                carpan, onceki = 1.0, (0, 0)
 
                 while not dur.is_set():
                     gri = cv2.cvtColor(np.array(s.grab(alan)), cv2.COLOR_BGRA2GRAY)
@@ -413,12 +508,23 @@ class Uygulama:
                         kx, ky, no = kilit_hedef
                         sh, sw = sablonlar[no][1][1].shape[:2]
                         x0, y0 = max(0, kx - sw // 2 - 150), max(0, ky - sh // 2 - 150)
-                        parca = gri[y0:ky + sh // 2 + 150, x0:kx + sw // 2 + 150]
+                        parca = gri[y0:max(0, ky + sh // 2 + 150), x0:max(0, kx + sw // 2 + 150)]
                         r = en_iyi_eslesme(parca, [sablonlar[no]], sayi["esik"])
                         if r:
                             bulunan = (r[0], r[1] + x0, r[2] + y0, *r[3:])
                     if bulunan is None:
                         bulunan = en_iyi_eslesme(gri, sablonlar, sayi["esik"])
+
+                    if bulunan is None and ot:
+                        if kilit_hedef:
+                            # Kilitli hedefin hemen çevresinde eşiği biraz düşür
+                            x1, y1 = max(0, kx - sw // 2 - 40), max(0, ky - sh // 2 - 40)
+                            yakin = gri[y1:max(0, ky + sh // 2 + 40), x1:max(0, kx + sw // 2 + 40)]
+                            r = en_iyi_eslesme(yakin, [sablonlar[no]], max(0.5, sayi["esik"] - 0.1))
+                            if r:
+                                bulunan = (r[0], r[1] + x1, r[2] + y1, *r[3:])
+                        if bulunan is None:
+                            bulunan = kismi_eslesme(gri, sablonlar, min(0.97, sayi["esik"] + 0.03))
 
                     if bulunan is None:
                         kilit_hedef = None
@@ -437,9 +543,26 @@ class Uygulama:
                     dx, dy = alan["left"] + px - mx, alan["top"] + py - my
 
                     istenen = set()
-                    if abs(dx) > w * 0.35:
+                    if mod == 2:
+                        tol = max(4, min(w, h) * 0.2)
+                        if abs(dx) > tol or abs(dy) > tol:
+                            # Hedefi aşıp geri dönüyorsa hamleyi küçült (titreme önleme)
+                            if dx * onceki[0] < 0 or dy * onceki[1] < 0:
+                                carpan = max(0.4, carpan * 0.85)
+                            onceki = (dx, dy)
+                            k, lim = sayi["hassasiyet"] * carpan, sayi["max_adim"]
+                            hx, hy = (round(max(-lim, min(lim, v * k))) for v in (dx, dy))
+                            mouse_oynat(hx, hy)
+                            toplam[0] += hx
+                            toplam[1] += hy
+                            # Hedefin yeni yerini tahmin et
+                            kilit_hedef = (round(px - hx / k), round(py - hy / k), no)
+                            self.durum_yaz(f"{isim} ({puan:.2f}) mouse")
+                            time.sleep(sayi["kare"])
+                            continue
+                    elif abs(dx) > w * 0.35:
                         istenen.add(a["sag"] if dx > 0 else a["sol"])
-                    if abs(dy) > h * 0.35:
+                    if mod == 1 and abs(dy) > h * 0.35:
                         istenen.add(a["asagi"] if dy > 0 else a["yukari"])
 
                     if not istenen:
@@ -454,7 +577,9 @@ class Uygulama:
                             time.sleep(0.04)
                             pydirectinput.keyUp(a["tik"])
                         dur.wait(sayi["bekle"])
-                        kilit_hedef = None
+                        merkeze_don()
+                        dur.wait(0.05)
+                        kilit_hedef, onceki = None, (0, 0)
                         continue
 
                     uzaklik = max(abs(dx), abs(dy))
