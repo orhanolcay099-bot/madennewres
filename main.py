@@ -43,12 +43,10 @@ ALANLAR = [
     ("bekle", "Tık sonrası bekleme (sn)", "0.25"),
     ("dongu_bekleme", "Tur bekleme (sn)", "0.001"),
     ("olcek_modu", "Ölçek (1x / hizli / genis)", "1x"),
-    ("guc", "Hamle oranı (0.3-1.0)", "0.7"),
-    ("adim", "Tek hamle sınırı (px)", "250"),
-    ("bekle_kare", "Hamle sonrası bekleme (sn)", "0.05"),
+    ("tarama", "Tarama modu", "netlik"),
+    ("netlik", "Netlik eşiği (15-150)", "40"),
+    ("nisan", "Crosshair maskesi (px)", "10"),
 ]
-SADECE_1 = {"sol", "sag", "yukari", "asagi", "kos", "uzak", "yakin", "dongu_bekleme"}
-SADECE_2 = {"guc", "adim", "bekle_kare"}
 
 OLCEK_TABLOSU = {
     "1x": (1.0,),
@@ -64,73 +62,64 @@ def resim_oku(yol: Path, mod=cv2.IMREAD_COLOR):
         return None
 
 
-def hazirla(bgr):
-    """Hedefi öğrenir: gri şablon, renk imzası ve kendine uygun benzerlik eşiği."""
-    gri = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
-    h, w = gri.shape
-    zemin = cv2.copyMakeBorder(gri, 8, 8, 8, 8, cv2.BORDER_REPLICATE)
-    denemeler = [cv2.GaussianBlur(zemin, (3, 3), 0), cv2.convertScaleAbs(zemin, alpha=0.85, beta=10),
-                 cv2.resize(zemin, None, fx=0.96, fy=0.96)]
-    puanlar = [cv2.matchTemplate(d, gri, cv2.TM_CCOEFF_NORMED).max()
-               for d in denemeler if d.shape[0] >= h and d.shape[1] >= w]
-    esik = float(np.clip(min(puanlar) - 0.08, 0.66, 0.84))
-    return {"gri": gri, "renk": renk(bgr), "esik": esik}
-
-
-def renk(bgr):
-    lab = cv2.cvtColor(bgr, cv2.COLOR_BGR2LAB)
-    return np.median(lab[..., 1:].reshape(-1, 2), axis=0)
-
-
-def blok_puani(parca, sablon):
-    """3x3 bloktan en iyi 5'inin ortalaması: ot bazı blokları kapatsa da tanır."""
-    h, w = sablon.shape
-    puanlar = []
-    for i in range(3):
-        for j in range(3):
-            dilim = (slice(i * h // 3, (i + 1) * h // 3), slice(j * w // 3, (j + 1) * w // 3))
-            puanlar.append(float(cv2.matchTemplate(parca[dilim], sablon[dilim], cv2.TM_CCOEFF_NORMED)[0, 0]))
-    return float(np.mean(sorted(puanlar)[-5:]))
-
-
-def adaylar(bgr, gri, sablonlar, esik, ot):
-    """Doğrulanmış tüm adaylar: (puan, x, y, w, h, şablon no)."""
-    sonuc = []
-    for no, t in enumerate(sablonlar):
-        T = t["gri"]
-        h, w = T.shape
-        if h > gri.shape[0] or w > gri.shape[1]:
+def en_iyi_eslesme(gri, sablonlar, esik, keskin=None):
+    """(puan, merkez_x, merkez_y, w, h, sablon_no) veya None döndürür."""
+    en_iyi = None
+    for no, (_isim, sablon) in sablonlar:
+        sh, sw = sablon.shape[:2]
+        if sh > gri.shape[0] or sw > gri.shape[1]:
             continue
-        sinir = esik or t["esik"]
-        parcalar = [(T, 0, 0)]
-        if ot and min(h, w) >= 27:
-            ph, pw = int(h * .6), int(w * .6)
-            parcalar += [(T[:ph], 0, 0), (T[:, :pw], 0, 0), (T[:, w - pw:], w - pw, 0)]
-        for parca, ox, oy in parcalar:
-            harita = cv2.matchTemplate(gri, parca, cv2.TM_CCOEFF_NORMED)
-            for _ in range(3):
-                _, p, _, (x, y) = cv2.minMaxLoc(harita)
-                if p < sinir - 0.1:
-                    break
-                cv2.rectangle(harita, (x - w // 2, y - h // 2), (x + w // 2, y + h // 2), -1.0, -1)
-                x, y = x - ox, y - oy
-                if x < 0 or y < 0 or x + w > gri.shape[1] or y + h > gri.shape[0]:
-                    continue
-                kesit = gri[y:y + h, x:x + w]
-                puan = float(cv2.matchTemplate(kesit, T, cv2.TM_CCOEFF_NORMED)[0, 0])
-                if ot and puan < sinir:
-                    puan = blok_puani(kesit, T) - 0.02
-                if puan >= sinir and np.linalg.norm(renk(bgr[y:y + h, x:x + w]) - t["renk"]) < 18:
-                    sonuc.append((puan, x + w // 2, y + h // 2, w, h, no))
-    return sonuc
+        sonuc = cv2.matchTemplate(gri, sablon, cv2.TM_CCOEFF_NORMED)
+        if keskin is not None:  # şekil + netlik: bulanık yerlerdeki eşleşmeleri ele
+            D = yogunluk(keskin, sw, sh)[sh // 2:sh // 2 + sonuc.shape[0], sw // 2:sw // 2 + sonuc.shape[1]]
+            sonuc[D < max(0.06, 0.5 * float(D.max()))] = -1
+        _, puan, _, yer = cv2.minMaxLoc(sonuc)
+        if puan >= esik and (en_iyi is None or puan > en_iyi[0]):
+            en_iyi = (puan, yer[0] + sw // 2, yer[1] + sh // 2, sw, sh, no)
+    return en_iyi
+
+
+def netlik_haritasi(gri, esik, nisan):
+    """Keskin kenar pikselleri (1) - bulanık alanlar (0). nisan: (x, y, yarıçap) yok sayılır."""
+    keskin = (np.abs(cv2.Laplacian(gri, cv2.CV_32F, ksize=3)) > esik).astype(np.float32)
+    x, y, yaricap = nisan
+    if yaricap > 0:
+        cv2.circle(keskin, (int(x), int(y)), int(yaricap), 0, -1)  # ekrandaki crosshair
+    return keskin
+
+
+def yogunluk(keskin, w, h):
+    return cv2.boxFilter(keskin, -1, (w, h), borderType=cv2.BORDER_CONSTANT)
+
+
+def net_bul(keskin, w, h, onceki=None):
+    """Hedef boyutundaki en net bölge: (puan, x, y, w, h, 0) veya None."""
+    w, h = min(w, keskin.shape[1]), min(h, keskin.shape[0])
+    D = yogunluk(keskin, w, h)
+    tepe = float(D.max())
+    if tepe < 0.06 or tepe < 2.5 * float(np.median(D)):
+        return None  # belirgin net bir yer yok
+    _, maske = cv2.threshold(D, tepe * 0.75, 1, cv2.THRESH_BINARY)
+    _, _, _, merkezler = cv2.connectedComponentsWithStats(maske.astype(np.uint8))
+    adaylar = merkezler[1:]
+    if onceki is not None:  # birden çok net yer varsa son hedefe yakın olanı seç
+        x, y = min(adaylar, key=lambda p: (p[0] - onceki[0]) ** 2 + (p[1] - onceki[1]) ** 2)
+    else:
+        x, y = max(adaylar, key=lambda p: D[int(p[1]), int(p[0])])
+    # Merkezi, pencere içindeki net piksellerin ortasına oturt
+    x0, y0 = max(0, int(x) - w // 2), max(0, int(y) - h // 2)
+    ys, xs = np.nonzero(keskin[y0:y0 + h, x0:x0 + w])
+    if len(xs):
+        x, y = x0 + (xs.min() + xs.max()) / 2, y0 + (ys.min() + ys.max()) / 2
+    return (tepe, int(x), int(y), w, h, 0)
 
 
 class Uygulama:
     def __init__(self, kok: tk.Tk):
         self.kok = kok
-        kok.title("Maden Yardımcısı v6")
+        kok.title("Maden Yardımcısı v3 Netlik")
         kok.attributes("-topmost", True)
-        kok.geometry("820x720")
+        kok.geometry("800x700")
         kok.protocol("WM_DELETE_WINDOW", self.kapat)
 
         self.dur = threading.Event()
@@ -150,10 +139,6 @@ class Uygulama:
             (HEDEFLER_KLASORU / "hedef_001.png").write_bytes(ESKI_SEKIL.read_bytes())
 
         self.alan = kayit.get("alan")
-        self.merkez = kayit.get("merkez")
-        self.mod = 1
-        self.ot = tk.BooleanVar(value=kayit.get("ot", True))
-        self.oto = tk.BooleanVar(value=kayit.get("oto", True))
         if "aktif_hedefler" in kayit:
             self.aktif_hedefler = set(kayit["aktif_hedefler"])
         else:
@@ -162,45 +147,35 @@ class Uygulama:
         # Durum çubuğu önce yerleşir, böylece pencere küçülse de görünür
         self.etiket_durum = ttk.Label(kok, padding=(8, 0, 8, 8))
         self.etiket_durum.pack(side="bottom", fill="x")
-        self.menu = ttk.Frame(kok, padding=40)
-        self.menu.pack(fill="both", expand=True)
-        for yazi, no in (("1. Mod: Yön Tuşları", 1), ("2. Mod: Doğrudan Mouse", 2),
-                         ("3. Mod: Akıllı Yön Tuşları", 3)):
-            ttk.Button(self.menu, text=yazi, command=lambda n=no: self.mod_ac(n)).pack(fill="x", pady=10, ipady=20)
-        ana = self.ana = ttk.Frame(kok, padding=8)
+        ana = ttk.Frame(kok, padding=8)
+        ana.pack(fill="both", expand=True)
 
         sol = ttk.LabelFrame(ana, text="Kontroller & Hız", padding=8)
         sol.pack(side="left", fill="y", padx=(0, 8))
-        self.giris, self.satirlar = {}, {}
+        self.giris = {}
         for i, (ad, etiket, varsayilan) in enumerate(ALANLAR):
-            yazi = ttk.Label(sol, text=etiket)
-            yazi.grid(row=i, column=0, sticky="w", pady=2)
+            ttk.Label(sol, text=etiket).grid(row=i, column=0, sticky="w", pady=2)
             deger = str(kayit.get(ad, varsayilan))
-            if ad == "olcek_modu":
-                e = ttk.Combobox(sol, values=list(OLCEK_TABLOSU), width=11, state="readonly")
-                e.set(deger if deger in OLCEK_TABLOSU else "1x")
+            secenekler = {"olcek_modu": list(OLCEK_TABLOSU), "tarama": ["sekil", "netlik", "karma"]}.get(ad)
+            if secenekler:
+                e = ttk.Combobox(sol, values=secenekler, width=11, state="readonly")
+                e.set(deger if deger in secenekler else varsayilan)
             else:
                 e = ttk.Entry(sol, width=14)
                 e.insert(0, deger)
             e.grid(row=i, column=1, sticky="e", padx=(6, 0), pady=2)
             self.giris[ad] = e
-            self.satirlar[ad] = (yazi, e)
 
         dugmeler = [
-            ("Tarama Alanı Seç", lambda: self.secim_baslat("alan")),
-            ("⊕ Merkez Nokta İşaretle", lambda: self.secim_baslat("merkez")),
+            ("Tarama Alanı Seç", lambda: self.secim_baslat(False)),
+            ("Netlik Testi (3 sn sonra)", self.netlik_testi),
             ("Ayarları Kaydet", self.ayar_kaydet),
             ("Başlat / Durdur (F8)", self.degistir),
-            ("← Geri (Ana Menü)", self.menuye_don),
         ]
         for i, (yazi, komut) in enumerate(dugmeler, start=len(ALANLAR)):
             ttk.Button(sol, text=yazi, command=komut).grid(row=i, column=0, columnspan=2, sticky="ew", pady=2)
         self.lbl_alan = ttk.Label(sol, text=self.alan_ozeti(), wraplength=240)
-        self.lbl_alan.grid(row=len(ALANLAR) + len(dugmeler), column=0, columnspan=2, sticky="w", pady=(6, 0))
-        ttk.Checkbutton(sol, text="Otomatik benzerlik", variable=self.oto).grid(
-            row=len(ALANLAR) + len(dugmeler) + 2, column=0, columnspan=2, sticky="w")
-        ttk.Checkbutton(sol, text="Ot/çimen toleransı", variable=self.ot).grid(
-            row=len(ALANLAR) + len(dugmeler) + 1, column=0, columnspan=2, sticky="w")
+        self.lbl_alan.grid(row=len(ALANLAR) + 3, column=0, columnspan=2, sticky="w", pady=(6, 0))
 
         sag = ttk.LabelFrame(ana, text="Hedef Resimleri", padding=8)
         sag.pack(side="right", fill="both", expand=True)
@@ -208,7 +183,7 @@ class Uygulama:
         satir.pack(fill="x", pady=(0, 6))
         for yazi, komut in [
             ("Resim Ekle", self.dosyadan_ekle),
-            ("Ekrandan Seç", lambda: self.secim_baslat("hedef")),
+            ("Ekrandan Seç", lambda: self.secim_baslat(True)),
             ("Aç / Kapat", self.secili_ac_kapat),
             ("Sil", self.secili_sil),
             ("Klasör", lambda: os.startfile(str(HEDEFLER_KLASORU))),
@@ -227,23 +202,6 @@ class Uygulama:
 
         self.hedefleri_yenile()
         self.izle()
-
-    def mod_ac(self, no):
-        self.mod = no
-        gizli = {1: SADECE_2, 2: SADECE_1,
-                 3: (SADECE_1 | SADECE_2) - {"sol", "sag", "yukari", "asagi", "guc", "bekle_kare"}}[no]
-        for ad, widgetlar in self.satirlar.items():
-            for w in widgetlar:
-                w.grid_remove() if ad in gizli else w.grid()
-        self.menu.pack_forget()
-        self.ana.pack(fill="both", expand=True)
-        self.durum_yaz(f"{no}. mod hazır")
-
-    def menuye_don(self):
-        self.dur.set()
-        self.ana.pack_forget()
-        self.menu.pack(fill="both", expand=True)
-        self.durum_yaz("Mod seç")
 
     # ---------- hedef listesi ----------
     def hedef_dosyalari(self):
@@ -335,14 +293,13 @@ class Uygulama:
 
     def alan_ozeti(self):
         a = self.alan
-        alan = f"Alan: {a['width']}x{a['height']} ({a['left']}, {a['top']})" if a else "Alan: Seçilmedi"
-        return alan + f"\nMerkez: {tuple(self.merkez) if self.merkez else 'ekran ortası'}"
+        return f"Alan: {a['width']}x{a['height']} ({a['left']}, {a['top']})" if a else "Alan: Seçilmedi"
 
     def ham_ayarlar(self):
         return {ad: w.get().strip().lower() for ad, w in self.giris.items()}
 
     def ayar_kaydet(self):
-        veri = {**self.ham_ayarlar(), "alan": self.alan, "merkez": self.merkez, "ot": self.ot.get(), "oto": self.oto.get(), "aktif_hedefler": sorted(self.aktif_hedefler)}
+        veri = {**self.ham_ayarlar(), "alan": self.alan, "aktif_hedefler": sorted(self.aktif_hedefler)}
         try:
             AYAR_DOSYASI.write_text(json.dumps(veri, ensure_ascii=False, indent=2), encoding="utf-8")
             self.durum_yaz("Ayarlar kaydedildi")
@@ -357,7 +314,7 @@ class Uygulama:
             if not (bos_olur or fare or a[ad] in pydirectinput.KEYBOARD_MAPPING):
                 raise ValueError(f"Geçersiz tuş: {a[ad]}")
         sayi = {}
-        for ad in ("esik", "uzak", "yakin", "bekle", "dongu_bekleme", "guc", "adim", "bekle_kare"):
+        for ad in ("esik", "uzak", "yakin", "bekle", "dongu_bekleme", "netlik", "nisan"):
             try:
                 sayi[ad] = float(a[ad].replace(",", "."))
             except ValueError:
@@ -366,17 +323,15 @@ class Uygulama:
                 raise ValueError("Sayılar negatif olamaz")
         if not 0.5 <= sayi["esik"] <= 0.99:
             raise ValueError("Benzerlik 0.50 - 0.99 olmalı")
-        if not 0 < sayi["guc"] <= 1 or sayi["adim"] < 20:
-            raise ValueError("Hamle oranı 0-1, hamle sınırı en az 20 olmalı")
         return a, sayi
 
     # ---------- ekran seçimi ----------
-    def secim_baslat(self, tur):
+    def secim_baslat(self, hedef_mi):
         self.dur.set()
         self.kok.withdraw()
-        self.kok.after(1200, lambda: self.secim_penceresi(tur))
+        self.kok.after(1200, lambda: self.secim_penceresi(hedef_mi))
 
-    def secim_penceresi(self, tur):
+    def secim_penceresi(self, hedef_mi):
         with mss.mss() as s:
             m = s.monitors[1]
             ham = np.array(s.grab(m))[:, :, :3].copy()
@@ -410,14 +365,9 @@ class Uygulama:
             x1, x2 = sorted((bas[0], max(0, min(o.x, m["width"]))))
             y1, y2 = sorted((bas[1], max(0, min(o.y, m["height"]))))
             kapat()
-            if tur == "merkez":
-                self.merkez = [m["left"] + o.x, m["top"] + o.y]
-                self.lbl_alan.config(text=self.alan_ozeti())
-                self.ayar_kaydet()
-                return
             if x2 - x1 <= 5 or y2 - y1 <= 5:
                 return
-            if tur == "hedef":
+            if hedef_mi:
                 ok, buf = cv2.imencode(".png", ham[y1:y2, x1:x2])
                 if ok:
                     isim = f"hedef_{int(time.time() * 1000)}.png"
@@ -436,14 +386,45 @@ class Uygulama:
         ust.bind("<Escape>", kapat)
         ust.focus_force()
 
+    def netlik_testi(self):
+        """Programın neyi 'net' gördüğünü yeşil, seçeceği yeri kırmızı gösterir."""
+        try:
+            _a, sayi = self.ayarlari_oku()
+            yol = next(p for p in self.hedef_dosyalari() if p.name in self.aktif_hedefler)
+            if not self.alan:
+                raise ValueError("Önce tarama alanı seç")
+        except (ValueError, StopIteration) as hata:
+            self.durum_yaz(str(hata) or "Aktif hedef yok")
+            return
+        self.kok.withdraw()
+
+        def cek():
+            with mss.mss() as s:
+                m = s.monitors[1]
+                bgr = np.array(s.grab(self.alan))[:, :, :3].copy()
+            self.kok.deiconify()
+            nisan = (m["left"] + m["width"] // 2 - self.alan["left"],
+                     m["top"] + m["height"] // 2 - self.alan["top"], sayi["nisan"])
+            keskin = netlik_haritasi(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), sayi["netlik"], nisan)
+            bgr[keskin > 0] = (0, 255, 0)
+            h, w = resim_oku(yol).shape[:2]
+            r = net_bul(keskin, w, h)
+            if r:
+                cv2.rectangle(bgr, (r[1] - w // 2, r[2] - h // 2), (r[1] + w // 2, r[2] + h // 2), (0, 0, 255), 2)
+            pil = Image.fromarray(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            pil.thumbnail((900, 650))
+            pencere = tk.Toplevel(self.kok)
+            pencere.title("Netlik testi" if r else "Netlik testi: net hedef bulunamadı")
+            pencere.foto = ImageTk.PhotoImage(pil)
+            ttk.Label(pencere, image=pencere.foto).pack()
+
+        self.kok.after(3000, cek)
+
     # ---------- çalışma ----------
     def calisiyor_mu(self):
         return self.is_parcacigi is not None and self.is_parcacigi.is_alive()
 
     def degistir(self):
-        if not self.ana.winfo_ismapped() and not self.calisiyor_mu():
-            self.durum_yaz("Önce bir mod seç")
-            return
         if self.calisiyor_mu():
             self.dur.set()
             self.durum_yaz("Durduruldu")
@@ -461,240 +442,126 @@ class Uygulama:
         self.ayar_kaydet()
         self.dur = threading.Event()
         self.is_parcacigi = threading.Thread(
-            target=self.dongu, daemon=True,
-            args=(self.dur, a, sayi, dict(self.alan), yollar, self.mod, self.merkez, self.ot.get(), self.oto.get())
+            target=self.dongu, args=(self.dur, a, sayi, dict(self.alan), yollar), daemon=True
         )
         self.is_parcacigi.start()
 
-    def dongu(self, dur, a, sayi, alan, yollar, mod, merkez, ot, oto):
-        basili, gecmis = set(), []
-        toplam = [0, 0]
-        t0 = [0.0]
+    def dongu(self, dur, a, sayi, alan, yollar):
+        basili = set()
 
-        def tuslar(istenen, kaydet=True):
-            if istenen == basili:
-                return
-            simdi = time.perf_counter()
-            if kaydet and basili:
-                gecmis.append((frozenset(basili), simdi - t0[0]))
-            t0[0] = simdi
+        def tuslari_ayarla(istenen):
+            # Sadece değişen tuşlar bırakılır/basılır; diğerleri basılı kalır
             for t in list(basili - istenen):
                 pydirectinput.keyUp(t)
                 basili.discard(t)
+            # Hızlandırma tuşu yön tuşlarından önce basılır
             for t in sorted(istenen - basili, key=lambda t: t != a["kos"]):
                 pydirectinput.keyDown(t)
                 basili.add(t)
 
-        def oynat(x, y):
-            ctypes.windll.user32.mouse_event(0x0001, int(x), int(y), 0, 0)
-            toplam[0] += int(x)
-            toplam[1] += int(y)
-
-        def merkeze_don():
-            tuslar(set())
-            ters = {a["sol"]: a["sag"], a["sag"]: a["sol"], a["yukari"]: a["asagi"], a["asagi"]: a["yukari"]}
-            for grup, sure in reversed(gecmis):
-                if dur.is_set():
-                    break
-                tuslar({ters.get(t, t) for t in grup}, False)
-                time.sleep(sure)
-            tuslar(set(), False)
-            gecmis.clear()
-            while any(toplam) and not dur.is_set():
-                x, y = (max(-150, min(150, v)) for v in toplam)
-                oynat(-x, -y)
-                time.sleep(0.012)
-
         try:
             sablonlar = []
             for yol in yollar:
-                img = resim_oku(yol)
-                if img is None:
+                gri = resim_oku(yol, cv2.IMREAD_GRAYSCALE)
+                if gri is None:
                     continue
-                for o in sorted(set(OLCEK_TABLOSU[a["olcek_modu"]]) | {0.93, 1.07}):
-                    r = img if o == 1.0 else cv2.resize(img, None, fx=o, fy=o)
-                    if min(r.shape[:2]) >= 12:
-                        sablonlar.append(hazirla(r))
+                for o in OLCEK_TABLOSU[a["olcek_modu"]]:
+                    r = gri if o == 1.0 else cv2.resize(gri, None, fx=o, fy=o)
+                    if min(r.shape[:2]) >= 8:
+                        sablonlar.append((len(sablonlar), (yol.name, r)))
             if not sablonlar:
-                self.durum_yaz("Hata: hedef resmi çok küçük veya okunamıyor")
+                self.durum_yaz("Hata: Geçerli şablon yok")
                 return
+
             self.durum_yaz("1.5 sn içinde oyuna geç")
             if dur.wait(1.5):
                 return
 
-            esik = None if oto else sayi["esik"]
+            kilit_hedef = None  # (x, y, şablon no): son görülen yer
+            kayip_zamani = None
             with mss.mss() as s:
                 m = s.monitors[1]
-                mx, my = merkez or (m["left"] + m["width"] // 2, m["top"] + m["height"] // 2)
-                cx, cy = mx - alan["left"], my - alan["top"]
-                kazanc = None          # mouse birimi başına ekran pikseli (x, y)
-                takip = None           # beklenen konum (x, y)
-                son_gorulme, hamle, onay, onceki = 0.0, 0, 0, None
-                basla = 0.0
-
-                buyuk = max(max(t["gri"].shape) for t in sablonlar)
-                hiz = [1200.0, 1200.0]   # 3. mod: px/sn (yüksek başlar, ölçtükçe öğrenir)
-
-                def bul(yer=None, yaricap=0):
-                    bgr = np.array(s.grab(alan))[:, :, :3].copy()
-                    x0 = y0 = 0
-                    if yer:
-                        pay = yaricap + buyuk
-                        x0 = max(0, min(int(yer[0]) - pay, bgr.shape[1] - 1))
-                        y0 = max(0, min(int(yer[1]) - pay, bgr.shape[0] - 1))
-                        bgr = bgr[y0:max(1, int(yer[1]) + pay), x0:max(1, int(yer[0]) + pay)].copy()
-                    bulunan = adaylar(bgr, cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), sablonlar, esik, ot)
-                    return [(p, x + x0, y + y0, w, h, no) for p, x, y, w, h, no in bulunan]
-
-                def en_yakin(liste, x, y, yaricap):
-                    liste = [c for c in liste if abs(c[1] - x) <= yaricap and abs(c[2] - y) <= yaricap]
-                    return min(liste, key=lambda c: (c[1] - x) ** 2 + (c[2] - y) ** 2 - c[0] * 400, default=None)
-
-                def kalibre(c):
-                    # Küçük bir deneme hamlesiyle hedefin kaç piksel kaydığını ölç
-                    for adim in (30, 80, 160):
-                        sx = adim if c[1] >= cx else -adim
-                        sy = adim if c[2] >= cy else -adim
-                        oynat(sx, sy)
-                        time.sleep(0.15)
-                        yeni = en_yakin(bul(), c[1], c[2], adim * 4)
-                        if yeni:
-                            kx, ky = (c[1] - yeni[1]) / sx, (c[2] - yeni[2]) / sy
-                            if 0.05 < kx < 20 and 0.05 < ky < 20:
-                                return [kx, ky], yeni
-                        oynat(-sx, -sy)
-                        time.sleep(0.15)
-                    return None, None
+                mx, my = m["left"] + m["width"] // 2, m["top"] + m["height"] // 2
 
                 while not dur.is_set():
-                    if takip:
-                        yaricap = 250 if mod == 3 else max(80, int(sayi["adim"]) // 3)
-                        c = en_yakin(bul(takip, yaricap), *takip, yaricap)
+                    gri = cv2.cvtColor(np.array(s.grab(alan)), cv2.COLOR_BGRA2GRAY)
+                    bulunan, keskin = None, None
+                    if a["tarama"] != "sekil":
+                        keskin = netlik_haritasi(gri, sayi["netlik"],
+                                                 (mx - alan["left"], my - alan["top"], sayi["nisan"]))
+                    if a["tarama"] == "netlik":
+                        h0, w0 = sablonlar[0][1][1].shape[:2]
+                        bulunan = net_bul(keskin, w0, h0, kilit_hedef[:2] if kilit_hedef else None)
+                    elif a["tarama"] == "karma":
+                        bulunan = en_iyi_eslesme(gri, sablonlar, max(0.45, sayi["esik"] - 0.2), keskin)
                     else:
-                        c = en_yakin(bul(), cx, cy, 100000)
+                        if kilit_hedef:
+                            # Hızlı yol: önce son konumun çevresinde, aynı şablonu ara
+                            kx, ky, no = kilit_hedef
+                            sh, sw = sablonlar[no][1][1].shape[:2]
+                            x0, y0 = max(0, kx - sw // 2 - 150), max(0, ky - sh // 2 - 150)
+                            parca = gri[y0:ky + sh // 2 + 150, x0:kx + sw // 2 + 150]
+                            r = en_iyi_eslesme(parca, [sablonlar[no]], sayi["esik"])
+                            if r:
+                                bulunan = (r[0], r[1] + x0, r[2] + y0, *r[3:])
+                        if bulunan is None:
+                            bulunan = en_iyi_eslesme(gri, sablonlar, sayi["esik"])
 
-                    if c is None:
-                        tuslar(set())      # görmeden asla hareket etme
-                        onay = 0
-                        if takip and time.perf_counter() - son_gorulme > 0.6:
-                            merkeze_don()
-                            takip = None
+                    if bulunan is None:
+                        kilit_hedef = None
+                        kayip_zamani = kayip_zamani or time.perf_counter()
+                        # Anlık kopmada tuşu kısa süre tut, sonra bırak
+                        if time.perf_counter() - kayip_zamani > 0.08:
+                            tuslari_ayarla(set())
                         self.durum_yaz("Hedef aranıyor")
-                        dur.wait(0.02)
+                        dur.wait(0.01)
                         continue
 
-                    puan, px, py, w, h, _no = c
-                    son_gorulme = time.perf_counter()
-                    if takip is None:
-                        takip, hamle, onay, onceki = (px, py), 0, 0, None
-                        basla = son_gorulme
-                        continue           # ikinci karede de görülmeden başlama
-                    takip = (px, py)
-                    dx, dy = px - cx, py - cy
-                    tol = max(5, min(w, h) * 0.22)
+                    kayip_zamani = None
+                    puan, px, py, w, h, no = bulunan
+                    kilit_hedef = (px, py, no)
+                    isim = sablonlar[no][1][0]
+                    dx, dy = alan["left"] + px - mx, alan["top"] + py - my
 
-                    if abs(dx) <= tol and abs(dy) <= tol:
-                        tuslar(set())
-                        onay += 1
-                        if onay < 2:
-                            time.sleep(0.02)
-                            continue
+                    istenen = set()
+                    if abs(dx) > w * 0.35:
+                        istenen.add(a["sag"] if dx > 0 else a["sol"])
+                    if abs(dy) > h * 0.35:
+                        istenen.add(a["asagi"] if dy > 0 else a["yukari"])
+
+                    if not istenen:
+                        tuslari_ayarla(set())
+                        self.durum_yaz(f"Tıklandı ({isim} {puan:.2f})")
                         if a["tik"] == "mouse":
                             pydirectinput.mouseDown()
-                            time.sleep(0.05)
+                            time.sleep(0.04)
                             pydirectinput.mouseUp()
                         else:
                             pydirectinput.keyDown(a["tik"])
-                            time.sleep(0.05)
+                            time.sleep(0.04)
                             pydirectinput.keyUp(a["tik"])
-                        self.durum_yaz(f"Tıklandı ({puan:.2f})")
                         dur.wait(sayi["bekle"])
-                        merkeze_don()
-                        dur.wait(0.1)
-                        takip = None
+                        kilit_hedef = None
                         continue
 
-                    onay = 0
-                    hamle += 1
-                    # ulaşılamıyor: mouse modunda 30 hamle, klavyede 8 saniye
-                    if (hamle > 30 if mod != 1 else son_gorulme - basla > 8):
-                        merkeze_don()
-                        takip = None
-                        dur.wait(0.3)
-                        continue
-                    self.durum_yaz(f"Hedefe gidiliyor ({puan:.2f}) {max(abs(dx), abs(dy))}px")
-
-                    if mod == 2:
-                        if kazanc is None:
-                            kazanc, yeni = kalibre(c)
-                            if kazanc is None:
-                                merkeze_don()
-                                self.durum_yaz("Kalibrasyon olmadı: hedef net görünürken tekrar başlat")
-                                return
-                            takip = (yeni[1], yeni[2])
-                            continue
-                        if onceki:         # gerçek kaymaya göre hassasiyeti düzelt
-                            for i, (eski, simdi, giden) in enumerate(zip(onceki[0], (px, py), onceki[1])):
-                                if abs(giden) >= 15:
-                                    olculen = (eski - simdi) / giden
-                                    if 0.6 < olculen / kazanc[i] < 1.6:
-                                        kazanc[i] = 0.7 * kazanc[i] + 0.3 * olculen
-                        sinir = sayi["adim"]
-                        gx, gy = (round(max(-sinir, min(sinir, d * sayi["guc"])) / k)
-                                  for d, k in zip((dx, dy), kazanc))
-                        onceki = ((px, py), (gx, gy))
-                        oynat(gx, gy)
-                        takip = (px - gx * kazanc[0], py - gy * kazanc[1])
-                        time.sleep(sayi["bekle_kare"])
-                    elif mod == 3:
-                        fark, sure, tus = (dx, dy), [0.0, 0.0], [None, None]
-                        adlar = (("sol", "sag"), ("yukari", "asagi"))
-                        for i in (0, 1):
-                            if abs(fark[i]) > tol:
-                                tus[i] = a[adlar[i][fark[i] > 0]]
-                                yol = min(abs(fark[i]), 220) * sayi["guc"]
-                                sure[i] = float(np.clip(yol / hiz[i], 0.012, 0.5))
-                        if onceki:       # önceki hamle hedefi aştıysa yavaşla
-                            for i in (0, 1):
-                                if onceki[i] * fark[i] < 0:
-                                    hiz[i] = min(6000.0, hiz[i] * 1.4)
-                        onceki = fark
-                        basla_t = time.perf_counter()
-                        tuslar({t for t in tus if t})
-                        for i in sorted((0, 1), key=lambda i: sure[i]):
-                            if tus[i]:
-                                time.sleep(max(0, basla_t + sure[i] - time.perf_counter()))
-                                tuslar(basili - {tus[i]})
-                        time.sleep(sayi["bekle_kare"])
-                        yeni = en_yakin(bul(takip, 250), px, py, 250)
-                        if yeni:         # gerçek kaymadan hızı öğren
-                            for i in (0, 1):
-                                kayma = (fark[i] - (yeni[1 + i] - (cx, cy)[i])) * np.sign(fark[i])
-                                if tus[i] and kayma > 3:
-                                    olculen = float(np.clip(kayma / sure[i], hiz[i] * 0.5, hiz[i] * 2))
-                                    hiz[i] = float(np.clip(0.4 * hiz[i] + 0.6 * olculen, 50, 6000))
-                            takip = (yeni[1], yeni[2])
+                    uzaklik = max(abs(dx), abs(dy))
+                    self.durum_yaz(f"{isim} ({puan:.2f}) -> {uzaklik}px")
+                    if uzaklik > sayi["yakin"]:
+                        # Uzakta: tuşlar kesintisiz basılı
+                        if a["kos"] and uzaklik > sayi["uzak"]:
+                            istenen.add(a["kos"])
+                        tuslari_ayarla(istenen)
+                        time.sleep(sayi["dongu_bekleme"])
                     else:
-                        istenen = set()
-                        if abs(dx) > tol:
-                            istenen.add(a["sag"] if dx > 0 else a["sol"])
-                        if abs(dy) > tol:
-                            istenen.add(a["asagi"] if dy > 0 else a["yukari"])
-                        uzaklik = max(abs(dx), abs(dy))
-                        if uzaklik > sayi["yakin"]:
-                            if a["kos"] and uzaklik > sayi["uzak"]:
-                                istenen.add(a["kos"])
-                            tuslar(istenen)
-                            time.sleep(sayi["dongu_bekleme"])
-                        else:
-                            tuslar(istenen)
-                            time.sleep(max(0.012, uzaklik / 2500))
-                            tuslar(set())
-                            time.sleep(0.03)
+                        # Yakında: hedefi geçmemek için kısa dokunuş
+                        tuslari_ayarla(istenen)
+                        time.sleep(max(0.012, uzaklik / 2000))
+                        tuslari_ayarla(set())
+                        time.sleep(0.015)
         except Exception as hata:
             self.durum_yaz(f"Hata: {hata}")
         finally:
-            tuslar(set())
+            tuslari_ayarla(set())
 
     def izle(self):
         basili = bool(ctypes.windll.user32.GetAsyncKeyState(0x77) & 0x8000)
